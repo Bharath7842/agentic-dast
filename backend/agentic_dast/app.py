@@ -3,7 +3,8 @@
     agentic-dast scan      --url URL --source DIR|GIT_URL --user NAME [login options]   # step 1 reachability, 2 login, 3 endpoints
     agentic-dast endpoints --source DIR|GIT_URL [--ref BRANCH]                          # step 3 only (no app needed)
     agentic-dast pages     --source DIR|GIT_URL [--url URL] [--app-url NAME=URL]         # step 4 only: frontend page URLs
-    agentic-dast login     --url URL [--source DIR|GIT_URL] --user NAME [--field k=v ...] [--totp-secret S] [--model M] [--agent] [--headed]
+    agentic-dast login     --url URL [--source DIR|GIT_URL] --user NAME [--agent] [--headed]
+    LLM: --llm-provider ollama|claude-cli [--model M]; the other provider is the backup
     agentic-dast map       --source DIR|GIT_URL                                          # login locators found in source
     agentic-dast serve     [--port 8000]                                                 # POST /scans, GET /scans/{id}
 
@@ -43,9 +44,8 @@ class ScanIn(BaseModel):
     source_ref: str | None = None           # git branch / tag / commit
     username: str
     password: str
-    fields: dict[str, str] = {}
-    totp_secret: str | None = None
-    model: str = Opts.model
+    llm_provider: str = "ollama"            # ollama | claude-cli (the other one is the backup)
+    model: str | None = None
     headed: bool = False
     agent: bool = False                     # LLM agent always logs in; source code is used as hints
     api_url: str | None = None              # base URL of the API, if the source does not show it
@@ -59,7 +59,8 @@ class EndpointsIn(BaseModel):
     frontend_url: str | None = None         # used for the base URL when nothing better is known
     api_url: str | None = None
     llm: bool = False                       # let the LLM fill gaps (slower; results are line-verified)
-    model: str = Opts.model
+    llm_provider: str = "ollama"
+    model: str | None = None
 
 
 @api.post("/scans")
@@ -68,15 +69,15 @@ def create_scan(body: ScanIn) -> dict:
         raise HTTPException(400, f"source_path is not a directory or git URL: {body.source_path}")
     job_id = uuid.uuid4().hex[:12]
     job = JOBS[job_id] = {"id": job_id, "status": "running", "target": body.target_url, "events": [], "result": None}
-    secrets = Secrets(body.username, body.password, body.fields, body.totp_secret)   # held in memory only
-    opts = Opts(model=body.model, headless=not body.headed, on_event=job["events"].append, ref=body.source_ref,
-                agent_only=body.agent)
+    secrets = Secrets(body.username, body.password)          # held in memory only
+    opts = Opts(model=body.model, provider=body.llm_provider, headless=not body.headed, on_event=job["events"].append,
+                ref=body.source_ref, agent_only=body.agent)
 
     def work():
         try:
             job["result"] = run_scan(body.target_url, body.source_path, secrets, opts, api_url=body.api_url, llm=body.llm,
                                      app_urls=body.app_urls)
-            job["status"] = "done"
+            job["status"] = job["result"]["status"]          # done | stopped (see stopped_at / reason)
         except Exception as e:                                   # report, never leak secrets in the message
             job["status"], job["error"] = "error", secrets.redact(f"{type(e).__name__}: {e}")
 
@@ -91,7 +92,10 @@ def list_endpoints(body: EndpointsIn) -> dict:
         src = resolve_source(body.source_path, body.source_ref)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    return find_endpoints(src, body.frontend_url, body.api_url, Opts(model=body.model) if body.llm else None)
+    try:
+        return find_endpoints(src, body.frontend_url, body.api_url, Opts(model=body.model, provider=body.llm_provider) if body.llm else None)
+    except Exception as e:                                   # grammar download / no LLM available
+        raise HTTPException(503, f"{type(e).__name__}: {e}")
 
 
 class PagesIn(EndpointsIn):
@@ -105,8 +109,11 @@ def list_pages(body: PagesIn) -> dict:
         src = resolve_source(body.source_path, body.source_ref)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    o = Opts(model=body.model) if body.llm else None
-    return find_pages(src, find_endpoints(src, body.frontend_url, body.api_url), body.frontend_url, body.app_urls, o)
+    o = Opts(model=body.model, provider=body.llm_provider) if body.llm else None
+    try:
+        return find_pages(src, find_endpoints(src, body.frontend_url, body.api_url), body.frontend_url, body.app_urls, o)
+    except Exception as e:
+        raise HTTPException(503, f"{type(e).__name__}: {e}")
 
 
 @api.get("/scans/{job_id}/pages")
@@ -175,13 +182,13 @@ def main(argv: list[str] | None = None):
         p.add_argument("--llm", action="store_true", help="steps 3-4: let the LLM fill gaps the code scan could not read")
         p.add_argument("--app-url", action="append", default=[], metavar="APP=URL",
                        help="base URL of a frontend app (folder name) that runs on another port")
-        p.add_argument("--model", default=Opts.model)
+        p.add_argument("--llm-provider", choices=["ollama", "claude-cli"], default="ollama",
+                       help="LLM for the agent and --llm (the other provider is used if this one keeps failing)")
+        p.add_argument("--model", help="model of that provider (default: gpt-oss:20b / claude-haiku-5-5)")
 
     def login_args(p):
         p.add_argument("--url", required=True, help="frontend URL of the running app")
         p.add_argument("--user", required=True, help="username or email")
-        p.add_argument("--field", action="append", default=[], metavar="NAME=VALUE", help="extra login field, typed as {{NAME}}")
-        p.add_argument("--totp-secret", default=os.getenv("DAST_TOTP_SECRET"))
         p.add_argument("--max-actions", type=int, default=Opts.max_actions)
         p.add_argument("--headed", action="store_true", help="show the browser window")
         p.add_argument("--agent", action="store_true", help="always log in with the LLM agent (source code used as hints)")
@@ -207,7 +214,7 @@ def main(argv: list[str] | None = None):
 
     try:
         run_cli(a)
-    except ValueError as e:                       # bad --source, git clone/fetch errors
+    except (ValueError, RuntimeError) as e:       # bad --source, git errors, no LLM available, grammar download failed
         sys.exit(f"error: {e}")
 
 
@@ -222,19 +229,19 @@ def run_cli(a):
     if a.cmd == "pages":
         emit = None if a.json else (lambda kind, **d: print_event({"kind": kind, **d}))
         src = resolve_source(a.source, a.ref, interactive=True)
-        o = Opts(model=a.model) if a.llm else None
+        o = Opts(model=a.model, provider=a.llm_provider) if a.llm else None
         res = find_pages(src, find_endpoints(src, a.url, a.api_url), a.url, dict(x.split("=", 1) for x in a.app_url), o, emit)
         print(json.dumps(res, indent=2) if a.json else pages_table(res))
         return
     if a.cmd == "endpoints":
         emit = None if a.json else (lambda kind, **d: print_event({"kind": kind, **d}))
         rep = find_endpoints(resolve_source(a.source, a.ref, interactive=True), a.url, a.api_url,
-                             Opts(model=a.model) if a.llm else None, emit)
+                             Opts(model=a.model, provider=a.llm_provider) if a.llm else None, emit)
         print(json.dumps(rep, indent=2) if a.json else endpoints_table(rep))
         return
     password = os.getenv("DAST_PASSWORD") or getpass.getpass("password: ")
-    secrets = Secrets(a.user, password, dict(f.split("=", 1) for f in a.field), a.totp_secret)
-    opts = Opts(model=a.model, headless=not a.headed, max_actions=a.max_actions,
+    secrets = Secrets(a.user, password)
+    opts = Opts(model=a.model, provider=a.llm_provider, headless=not a.headed, max_actions=a.max_actions,
                 on_event=None if a.json else print_event, ref=a.ref, interactive=True, agent_only=a.agent)
     if a.cmd == "login":
         res = run_login(a.url, a.source, secrets, opts)
@@ -248,9 +255,8 @@ def run_cli(a):
         if name == "reachability":
             print(heading("Step 1: Reachability"))
             print(reach_table(data))
-            if not data[0]["ok"]:
-                print("   frontend not reachable: login skipped. Start the app or check --url.")
-            print(heading("Step 2: Login"), flush=True)
+            if data[0]["ok"]:
+                print(heading("Step 2: Login"), flush=True)
         elif name == "login" and data:
             data.pop("events", None)
             print(summary(data, a.user, a.url), flush=True)
@@ -262,11 +268,14 @@ def run_cli(a):
         elif name == "pages":
             print(heading("Step 4: Frontend pages in the source code"))
             print(pages_table(data) if data else "   no source given", flush=True)
+        elif name == "stopped":
+            print(heading(f"STOPPED at {data['stopped_at']}"))
+            print(f"   ❌ {data['reason']}", flush=True)
 
     res = run_scan(a.url, a.source, secrets, opts, on_step, a.api_url, a.llm, dict(x.split("=", 1) for x in a.app_url))
     if a.json:
         print(json.dumps(res, indent=2, default=str))
-    sys.exit(0 if res["login"] and res["login"]["verdict"] == "OK" else 1)
+    sys.exit(0 if res["status"] == "done" else 1)
 
 
 def heading(title: str) -> str:

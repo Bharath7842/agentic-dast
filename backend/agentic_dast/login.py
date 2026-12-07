@@ -1,6 +1,10 @@
 """Login phase: source locator map -> fast path (no LLM) -> LangChain agent -> verify in code.
 
-The agent's own claim is recorded but never decides the verdict: `signals()` checks the browser state itself.
+Only username/email + password logins. Rules:
+- at most MAX_SUBMITS login submits per run (direct fill and agent together); wrong password -> retry, then FAILED
+- CAPTCHA, one-time code (OTP/2FA) or SSO -> BLOCKED at once (cancelled, no retry)
+- "logged in elsewhere / please log in again" (single-session apps) -> log in again (counts as an attempt)
+- the agent's own claim is recorded but never decides the verdict: `signals()` checks the browser state itself
 """
 
 from __future__ import annotations
@@ -25,10 +29,11 @@ from urllib.parse import urljoin, urlsplit
 from playwright.sync_api import Browser, sync_playwright
 
 from .browser import Owner, Secrets, Session, make_tools
+from .llm import NUM_CTX, LLM, LLMUnavailable  # noqa: F401  (NUM_CTX re-exported for older imports)
 
 RUNS_DIR = Path(__file__).resolve().parents[2] / "runs"
 REPOS_DIR = Path(__file__).resolve().parents[2] / "repos"      # git sources are cloned here
-NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "32768"))   # one value for every call, or Ollama reloads the model
+MAX_SUBMITS = 3
 
 ERROR_RE = re.compile(
     r"(?i)\b(invalid|incorrect|wrong|failed|unable to (?:log|sign)|does ?n[o']t match)\b[^.\n]{0,40}\b(password|credential|login|user|e-?mail)"
@@ -45,11 +50,12 @@ How to work:
 - Point at elements by that id: fill(ref_id="e12", text="{{{{USERNAME}}}}"), fill(ref_id="e15", text="{{{{PASSWORD}}}}"),
   click(ref_id="e20"). The ref_id is always the eN id, never a placeholder.
 - Fill the username and password, then click the sign-in button (or press Enter in the password field).
-  If only a username field is shown, submit it and continue on the next step. Fill extra fields only with the
-  placeholders you were given.
+  If only a username field is shown, submit it and continue on the next step. Submit at most once: the tools refuse
+  further login attempts.
 - Never click sign-up, forgot-password, or single-sign-on / social login buttons (Google, Microsoft, Apple, GitHub,
   Okta, SSO, national ID).
 - click() and press() return the new page snapshot: read it to see the result.
+- If the app says you are logged in elsewhere / must log in again, and offers a button to continue here, click it.
 - Finish with finish(status, reason): logged_in when you see the application after login; failed when the app rejected
   the credentials or you cannot find a login form; blocked when it needs a CAPTCHA, an SMS/email code, or SSO only.
 - Be brief. You have at most {max_actions} actions."""
@@ -57,7 +63,9 @@ How to work:
 
 @dataclass
 class Opts:
-    model: str = os.getenv("DAST_MODEL", "gpt-oss:20b")
+    model: str | None = None        # model of the chosen provider (default per provider)
+    provider: str = "ollama"        # ollama | claude-cli; the other one is the backup
+    llm: LLM | None = None          # set per run from provider/model; shared by login and the gap-filling steps
     headless: bool = True
     max_actions: int = 20
     runs_dir: Path = RUNS_DIR
@@ -73,6 +81,15 @@ class Run:
     opts: Opts
     out: Path
     events: list = field(default_factory=list)
+    submits: int = 0
+
+    def submit(self) -> bool:
+        if self.submits >= MAX_SUBMITS:
+            self.emit("submit_refused", why=f"{MAX_SUBMITS} login attempts used")
+            return False
+        self.submits += 1
+        self.emit("submit", attempt=self.submits, of=MAX_SUBMITS)
+        return True
 
     def emit(self, kind: str, **data):
         e = self.secrets.redact_obj({"t": round(time.time(), 2), "kind": kind, **data})
@@ -111,7 +128,8 @@ def resolve_source(source: str | Path | None, ref: str | None = None, interactiv
     env = {**os.environ, **({} if interactive else {"GIT_TERMINAL_PROMPT": "0"})}
 
     def git(*args: str):
-        p = subprocess.run([*GIT, "-C", str(d), *args], env=env, capture_output=not interactive, text=True, timeout=600)
+        # stderr is captured for the error message; credential prompts still work (git asks on the terminal itself)
+        p = subprocess.run([*GIT, "-C", str(d), *args], env=env, capture_output=True, text=True, timeout=600)
         if p.returncode:
             raise ValueError(f"git {args[0]} failed for {safe_url(url)}: {(p.stderr or '').strip()[-400:]}")
 
@@ -152,8 +170,15 @@ def run_login(url: str, source: str | Path | None, secrets: Secrets, opts: Opts 
         http_creds = {"username": secrets.values["USERNAME"], "password": secrets.values["PASSWORD"]}
         r.emit("http_auth", note="server asks for HTTP Basic/Digest auth")
 
+    if opts.llm is None:
+        opts.llm = LLM(opts.provider, opts.model, r.emit)
+    s = sig = None
+    how, blocked, error, recipe = None, None, None, {"login_url": url, "steps": []}
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=opts.headless)
+        try:
+            browser = pw.chromium.launch(headless=opts.headless)
+        except Exception as e:
+            raise RuntimeError(f"Chromium could not start ({str(e).splitlines()[0][:120]}). Run: .venv/bin/playwright install chromium")
         sessions: list[Session] = []
         try:
             if http_creds:
@@ -162,30 +187,42 @@ def run_login(url: str, source: str | Path | None, secrets: Secrets, opts: Opts 
                 s.goto(url)
                 sig, how = http_signals(s), "http-auth"
             else:
-                if opts.agent_only:
-                    s, sig = None, {"why": [], "note": "direct fill skipped (--agent)"}
-                    r.emit("fast_path_skipped", why=[sig["note"]])
-                else:
-                    s, sig, how = fast_path(browser, url, lmap, r, sessions)
-                if s is None:
-                    s, sig, how = agent_path(browser, url, source, lmap, r, sessions, sig)
-            r.emit("checked", how=how, **{k: v for k, v in sig.items() if k != "network"})
-            if sig["logged_in"] and not http_creds:
+                for attempt in range(1, MAX_SUBMITS + 1):
+                    if r.submits >= MAX_SUBMITS:
+                        break
+                    r.emit("attempt", n=attempt, of=MAX_SUBMITS)
+                    s, sig, how, blocked = one_attempt(browser, url, source, lmap, r, sessions)
+                    if blocked or sig.get("logged_in") or sig.get("error"):
+                        break
+                    again = s.relogin_message()
+                    if again:
+                        r.emit("relogin", message=again, action="logging in again")
+                        continue
+                    if sig.get("errors") or sig.get("auth_rejected"):
+                        r.emit("retry", why="credentials rejected: " + "; ".join(sig.get("errors") or sig.get("auth_calls") or []))
+                        time.sleep(2)
+                        continue
+                    if r.submits == 0 and attempt >= 2:
+                        break                                 # never found a form to submit: retrying will not help
+            error = sig.get("error") if sig else "no login attempt could be made"
+            r.emit("checked", how=how, attempts=r.submits, **{k: v for k, v in (sig or {}).items() if k != "network"})
+            if sig and sig.get("logged_in") and not http_creds:
                 sig["protected"] = protected_check(browser, s, url, secrets, sessions)
-            verdict, reason = decide(sig, s.claim)
-            s.page.screenshot(path=str(r.out / "after_login.png"), full_page=True)
-            s.context.storage_state(path=str(r.out / "storage_state.json"))
-            recipe = {"login_url": url, "steps": s.trace}
+            verdict, reason = decide(sig or {"logged_in": False}, s.claim if s else None, blocked, error, r.submits)
+            if s:
+                s.page.screenshot(path=str(r.out / "after_login.png"), full_page=True)
+                s.context.storage_state(path=str(r.out / "storage_state.json"))
+                recipe = {"login_url": url, "steps": s.trace}
+                (r.out / "network.json").write_text(json.dumps(secrets.redact_obj(s.network), indent=2))
             (r.out / "recipe.json").write_text(json.dumps(recipe, indent=2))
-            (r.out / "network.json").write_text(json.dumps(secrets.redact_obj(s.network), indent=2))
         finally:
             for x in sessions:
                 x.close()
             browser.close()
 
     result = secrets.redact_obj({
-        "run_id": run_id, "verdict": verdict, "reason": reason, "how": how, "target": url, "landed": sig.get("url"),
-        "signals": {k: v for k, v in sig.items() if k != "network"}, "agent_claim": s.claim,
+        "run_id": run_id, "verdict": verdict, "reason": reason, "how": how, "target": url, "landed": (sig or {}).get("url"),
+        "attempts": r.submits, "signals": {k: v for k, v in (sig or {}).items() if k != "network"}, "agent_claim": s.claim if s else None,
         "recipe": recipe, "seconds": round(time.time() - t0, 1), "artifacts": str(r.out), "events": r.events,
     })
     (r.out / "result.json").write_text(json.dumps(result, indent=2))
@@ -199,17 +236,43 @@ def login_urls(url: str, lmap: dict) -> list[str]:
     return list(dict.fromkeys(urls))
 
 
+def one_attempt(browser: Browser, url: str, source, lmap: dict, r: Run, sessions: list) -> tuple:
+    """(session, signals, how, blocked reason). The login page is checked for CAPTCHA / SSO first."""
+    probe = Session(browser, r.secrets, on_submit=r.submit)
+    sessions.append(probe)
+    probe.goto(url)
+    why_blocked = probe.blocked(url)
+    if why_blocked:
+        return probe, {"logged_in": False, "url": probe.page.url}, "pre-check", why_blocked
+    s, sig, how = (None, {"why": [], "note": "direct fill skipped (--agent)"}, None)
+    if r.opts.agent_only:
+        r.emit("fast_path_skipped", why=[sig["note"]])
+    else:
+        s, sig, how = fast_path(browser, url, lmap, r, sessions)
+    if s is None:
+        try:
+            s, sig, how = agent_path(browser, url, source, lmap, r, sessions, sig)
+        except LLMUnavailable as e:
+            return probe, {"logged_in": False, "url": probe.page.url, "error": str(e)}, "agent", None
+    why_blocked = s.blocked(url)                       # also after an "OK-looking" submit: a code page is not logged in
+    if why_blocked:
+        sig["logged_in"] = False
+    if not why_blocked and s.claim and s.claim.get("status") == "blocked":
+        why_blocked = s.claim.get("reason") or "the agent reported CAPTCHA / one-time code / SSO"
+    return s, sig, how, why_blocked
+
+
 def fast_path(browser: Browser, url: str, lmap: dict, r: Run, sessions: list) -> tuple:
-    """Fill the top source candidates on the likely login pages. Zero LLM calls. At most 2 submits (lockout)."""
-    submits, why = 0, []
+    """Fill the top source candidates on the likely login pages. Zero LLM calls. One submit per attempt."""
+    why = []
     for cand in lmap["candidates"][:3]:
         if not cand.get("username"):
             why.append(f"{cand['file']}:{cand['line']}: no username field (multi-step?)")
             continue
         for page_url in login_urls(url, lmap):
-            if submits >= 2:
+            if r.submits >= MAX_SUBMITS:
                 break
-            s = Session(browser, r.secrets)
+            s = Session(browser, r.secrets, on_submit=r.submit)
             sessions.append(s)
             s.goto(page_url)
             user = s.find(cand["username"]["locators"])
@@ -220,14 +283,17 @@ def fast_path(browser: Browser, url: str, lmap: dict, r: Run, sessions: list) ->
             s.fill(user, "{{USERNAME}}")
             s.fill(pw, "{{PASSWORD}}")
             sub = s.find(cand["submit"]["locators"]) if cand.get("submit") else None
-            s.click(sub) if sub else s.press(pw, "Enter")
-            submits += 1
+            try:
+                s.click(sub) if sub else s.press(pw, "Enter")
+            except ValueError:                                 # attempt limit reached
+                break
             sig = signals(s, page_url, lmap)
             r.emit("fast_path", candidate=f"{cand['file']}:{cand['line']}", page=page_url, logged_in=sig["logged_in"],
                    errors=sig["errors"], auth_calls=sig["auth_calls"])
-            if sig["logged_in"] or sig["errors"] or sig["auth_rejected"]:
-                return s, sig, "fast-path"        # rejected credentials: the agent would not do better
+            if sig["logged_in"] or sig["errors"] or sig["auth_rejected"] or s.relogin_message() or s.blocked(url):
+                return s, sig, "fast-path"        # rejected / blocked / relogin: decided by the attempt loop
             why.append(f"{cand['file']}:{cand['line']} on {page_url}: submitted, outcome unclear")
+            return None, {"why": why}, None       # one submit per attempt; the agent takes over
     if not lmap["candidates"]:
         why.append("no login form found in source" if lmap["files_scanned"] else "no source given")
     r.emit("fast_path_skipped", why=why)
@@ -236,21 +302,18 @@ def fast_path(browser: Browser, url: str, lmap: dict, r: Run, sessions: list) ->
 
 def agent_path(browser: Browser, url: str, source: Path | None, lmap: dict, r: Run, sessions: list, fast: dict) -> tuple:
     from langchain.agents import create_agent
-    from langchain_ollama import ChatOllama
     from langgraph.errors import GraphRecursionError
 
-    s = Session(browser, r.secrets)
+    o = r.opts
+    llm = o.llm.ensure()                                 # LLMUnavailable if neither provider answers
+    s = Session(browser, r.secrets, on_submit=r.submit)
     sessions.append(s)
     s.goto(url)
-    o = r.opts
-    model = ChatOllama(model=o.model, temperature=0, num_ctx=NUM_CTX, keep_alive="30m",
-                       reasoning="low" if "gpt-oss" in o.model else None,
-                       base_url=os.getenv("OLLAMA_HOST", "http://localhost:11434"))
     owner = Owner()
-    agent = create_agent(model, make_tools(s, source, o.max_actions, owner),
+    agent = create_agent(llm.models()[0], make_tools(s, source, o.max_actions, owner), middleware=llm.agent_middleware(),
                          system_prompt=SYSTEM.format(placeholders=", ".join(r.secrets.placeholders), max_actions=o.max_actions))
     task = agent_task(url, lmap, fast.get("why", []))
-    r.emit("agent_start", model=o.model)
+    r.emit("agent_start", model=llm.name)
 
     def loop():
         try:
@@ -271,14 +334,20 @@ def agent_path(browser: Browser, url: str, source: Path | None, lmap: dict, r: R
                                 s.claim = claim_from_text(str(m.content))   # small models often write the call as text
         except GraphRecursionError:
             r.emit("agent_stopped", why="step limit reached")
-        except Exception as e:                           # model/server errors: report, then verify what happened
+        except Exception as e:                           # model failed 3x on both providers: report, then verify
             r.emit("agent_error", error=f"{type(e).__name__}: {str(e)[:300]}")
+            agent_failed.append(str(e)[:200])
+
+    agent_failed: list = []
 
     worker = threading.Thread(target=loop, daemon=True)
     worker.start()
     owner.serve_until(worker)                            # browser calls run here, on the Playwright thread
     login_page = s.trace[0]["url"] if s.trace else url
-    return s, signals(s, login_page, lmap), "agent"
+    sig = signals(s, login_page, lmap)
+    if agent_failed and not sig["logged_in"]:
+        sig["error"] = "LLM failed (3 tries on each provider): " + agent_failed[0]
+    return s, sig, "agent"
 
 
 FINISH_TEXT = re.compile(r"finish\(\s*(?:status\s*=\s*)?[\"']?(logged_in|failed|blocked)[\"']?"
@@ -372,13 +441,16 @@ def protected_check(browser: Browser, s: Session, url: str, secrets: Secrets, se
     return anon.password_visible() or not same_page(anon.page.url, landing)
 
 
-def decide(sig: dict, claim: dict | None) -> tuple[str, str]:
-    if not sig["logged_in"]:
-        if claim and claim.get("status") == "blocked":
-            return "BLOCKED", claim.get("reason", "login needs CAPTCHA, a one-time code, or SSO")
+def decide(sig: dict, claim: dict | None, blocked: str | None = None, error: str | None = None, attempts: int = 0) -> tuple[str, str]:
+    if blocked:
+        return "BLOCKED", f"cancelled: {blocked} (only username/email + password logins are supported)"
+    if not sig.get("logged_in"):
+        if error:
+            return "ERROR", error
+        tries = f" after {attempts} attempt(s)" if attempts else ""
         if sig.get("errors") or sig.get("auth_rejected"):
-            return "FAILED", "credentials rejected: " + "; ".join(sig.get("errors") or sig.get("auth_calls") or [])
-        return "FAILED", (claim or {}).get("reason") or "could not complete a login"
+            return "FAILED", f"credentials rejected{tries}: " + "; ".join(sig.get("errors") or sig.get("auth_calls") or [])
+        return "FAILED", ((claim or {}).get("reason") or "could not complete a login") + tries
     evidence = ([f"login request {', '.join(sig['auth_calls'])}"] if sig.get("auth_ok") and sig.get("auth_calls") else []) \
         + ([f"HTTP {sig['http_status']}"] if sig.get("http_status") else []) \
         + ([f"new cookies {', '.join(sig['new_cookies'])}"] if sig.get("new_cookies") else []) \

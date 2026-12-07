@@ -39,6 +39,30 @@ arch -arm64 ~/.local/bin/uv sync          # builds the Rust extension (core/) wi
 `/usr/local/bin/uv` on this machine is an Intel build, and running it makes the Rust link step fail. Use the arm64 `uv`
 in `~/.local/bin`. After changing Rust code, run `arch -arm64 ~/.local/bin/uv sync --reinstall-package dast-core`.
 
+## When something fails
+Only **username/email + password** logins are supported.
+
+| Situation | What happens |
+|---|---|
+| Bad `--source`, git clone/fetch error | **stop**, with git's message |
+| Chromium missing | **stop**: run `.venv/bin/playwright install chromium` |
+| LLM needed (`--agent`, `--llm`, no source) but neither provider answers | **stop** before anything runs |
+| Frontend not reachable | **stop**; nothing else runs |
+| Wrong password | up to **3 login attempts in total** (direct fill + agent together), then **FAILED → stop** |
+| "Logged in elsewhere / please log in again" | log in again (counts as one of the 3 attempts) |
+| CAPTCHA, one-time code (OTP/2FA), SSO | **BLOCKED → stop at once**, no retry |
+| API down while the frontend is up | login result says which API host is not reachable |
+| Grammar download fails | **stop** (the first scan of a language needs internet; cached in `grammars/` after) |
+| One LLM call fails (steps 3–4) | 3 tries, then the backup provider (3 tries), then that item is skipped |
+| Crash inside a step | **stop**; earlier results are kept (`status: stopped`, `stopped_at`, `reason`) |
+
+Exit code 0 only when every step finished.
+
+**LLM providers.** `--llm-provider ollama` (default, `gpt-oss:20b`) or `--llm-provider claude-cli` (Claude through the
+Claude Code CLI, `claude-haiku-5-5`). `--model` sets the model of the chosen one. The other provider is the backup when
+the chosen one is unavailable or keeps failing. Claude CLI receives page snapshots and code snippets, never
+credentials.
+
 ## Scan: steps 1–3
 ```bash
 cd backend
@@ -140,10 +164,8 @@ The LLM's reasoning is printed live, like the login agent's.
 
 # log in. The password comes from DAST_PASSWORD or a hidden prompt, never from the command line
 DAST_PASSWORD=... .venv/bin/agentic-dast login --url http://localhost:4200 --source /path/to/app --user alice
-    [--field tenant=acme]       # extra login fields, typed as {{TENANT}}
-    [--totp-secret BASE32]      # authenticator-app codes, typed as {{OTP}}
     [--agent]                   # always use the LLM agent; the source code becomes its hints
-    [--model qwen2.5-coder:14b] [--headed] [--max-actions 20]
+    [--llm-provider ollama|claude-cli] [--model M] [--headed] [--max-actions 20]
 
 # REST API
 .venv/bin/agentic-dast serve --port 8000

@@ -1,6 +1,9 @@
-"""Scan pipeline. Step 1: reachability. Step 2: login. Step 3: REST endpoints from source code (any language).
+"""Scan pipeline. Step 1: reachability. Step 2: login. Step 3: REST endpoints. Step 4: frontend pages.
 
-Later steps (sample payloads, live traffic, attacks) plug in after these.
+Stop rules: bad source / git error, Chromium missing, no LLM when one is needed (both providers down), frontend not
+reachable, login not OK (FAILED / BLOCKED / ERROR), grammar download failure, or a crash inside a step -> the scan stops
+there (`status: stopped`, `stopped_at`, `reason`); finished steps are kept. A failing LLM call is retried 3x per
+provider, then that one item is skipped and the step goes on.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from .browser import Secrets
+from .llm import LLM, LLMUnavailable
 from .login import Opts, resolve_source, run_login
 from .pages import find_pages, folder_routes
 
@@ -57,6 +61,10 @@ def origin(url: str) -> str:
 SOURCES = ("server", "client", "spec", "rule", "llm")       # where an endpoint was found, in display order
 
 
+class GrammarError(RuntimeError):
+    pass
+
+
 def key_of(method: str, path: str) -> tuple[str, str]:
     return method, re.sub(r"\{[^}]*\}", "{}", path)
 
@@ -75,6 +83,13 @@ def find_endpoints(source: Path, frontend_url: str | None = None, api_url: str |
     import dast_core
     emit = emit or (lambda kind, **d: None)
     rep = json.loads(dast_core.endpoints(str(source), str(GRAMMARS_DIR)))
+    missing = {k: v["no_grammar"] for k, v in rep["languages"].items() if v.get("no_grammar")}
+    if missing:
+        raise GrammarError("grammar download failed for " + ", ".join(f"{k} ({n} files)" for k, n in missing.items())
+                           + ": internet access is needed the first time a language is scanned (cached in grammars/)")
+    if llm:
+        llm.llm = llm.llm or LLM(llm.provider, llm.model, emit)
+        llm.llm.ensure()                                          # LLMUnavailable: both providers down -> stop
     rows = {key_of(e["method"], e["path"]): e for e in rep["endpoints"]}
     specs = spec_endpoints(source)
     for m, p, at in specs:
@@ -203,17 +218,10 @@ def normalize(path: str) -> str:
 
 # ---- the LLM on the gaps ------------------------------------------------------------------------------------------
 
-def llm_model(o: Opts):
-    from langchain_ollama import ChatOllama
-    from .login import NUM_CTX
-    return ChatOllama(model=o.model, temperature=0, num_ctx=NUM_CTX, keep_alive="30m",
-                      reasoning="low" if "gpt-oss" in o.model else None,
-                      base_url=os.getenv("OLLAMA_HOST", "http://localhost:11434"))
-
-
-def ask(model, schema, system: str, user: str, emit: Callable, label: str):
-    """Structured answer from the LLM; its reasoning is shown like the login agent's."""
-    out = model.with_structured_output(schema, include_raw=True).invoke([("system", system), ("user", user)])
+def ask(llm: LLM, schema, system: str, user: str, emit: Callable, label: str):
+    """Structured answer: 3 tries per provider, then the backup provider; raises if both fail (caller skips the item).
+    The model's reasoning is shown like the login agent's."""
+    out = llm.structured(schema, [("system", system), ("user", user)], label)
     thinking = (out["raw"].additional_kwargs or {}).get("reasoning_content") if out.get("raw") is not None else None
     if thinking:
         emit("thinking", text=f"[{label}] " + " ".join(thinking.split())[:1200])
@@ -270,7 +278,7 @@ def llm_fill(root: Path, rep: dict, rows: dict, o: Opts, emit: Callable) -> dict
     class Pick(BaseModel):
         file: str = Field(description="one file path from the candidate list, or empty if none")
 
-    model = llm_model(o)
+    model = o.llm
     system = ("You find HTTP endpoints in source code. Report only endpoints whose URL path is literally written in this "
               "code (a string, a route table, or a route config). Never invent paths. If the HTTP method is given by "
               "separate handler functions for one path (e.g. doGet/doPost, get()/post() methods), list one endpoint per "
@@ -403,29 +411,80 @@ def spec_endpoints(root: Path) -> list[tuple[str, str, str]]:
 
 # ---- pipeline ---------------------------------------------------------------------------------------------------
 
+def browser_ok() -> str | None:
+    from playwright.sync_api import sync_playwright
+    try:
+        with sync_playwright() as pw:
+            pw.chromium.launch().close()
+    except Exception as e:
+        return f"Chromium could not start ({str(e).splitlines()[0][:100]}). Run: .venv/bin/playwright install chromium"
+    return None
+
+
 def run_scan(url: str, source: str | Path | None, secrets: Secrets, opts: Opts | None = None,
              on_step: Callable[[str, object], None] | None = None, api_url: str | None = None, llm: bool = False,
              app_urls: dict | None = None) -> dict:
     opts = opts or Opts()
     step = on_step or (lambda name, data: None)
-    src = resolve_source(source, opts.ref, opts.interactive)
     emit = lambda kind, **d: opts.on_event and opts.on_event(secrets.redact_obj({"kind": kind, **d}))
-    endpoints = find_endpoints(src, url, api_url, opts if llm else None, emit) if src else None   # static: needed early
+    res = {"target": url, "status": "running", "stopped_at": None, "reason": None, "source": None,
+           "reachability": None, "login": None, "endpoints": None, "pages": None}
+
+    def stop(where: str, why: str) -> dict:
+        res.update(status="stopped", stopped_at=where, reason=secrets.redact(why))
+        step("stopped", res)
+        return res
+
+    try:
+        src = resolve_source(source, opts.ref, opts.interactive)
+    except ValueError as e:
+        return stop("source", str(e))
+    res["source"] = str(src) if src else None
+    why = browser_ok()
+    if why:
+        return stop("preflight", why)
+    opts.llm = LLM(opts.provider, opts.model, emit)
+    if opts.agent_only or llm or not src:                     # the LLM will surely be needed: check it up front
+        try:
+            opts.llm.ensure()
+        except LLMUnavailable as e:
+            return stop("preflight", str(e))
+
+    static, static_err = None, None
+    try:
+        static = find_endpoints(src, url, api_url) if src else None       # offline; gives the API hosts to check
+    except Exception as e:
+        static_err = f"{type(e).__name__}: {e}"
 
     targets = [(url, "frontend")]
-    apis = {origin(e["url"]): e["base_from"] for e in (endpoints or {}).get("endpoints", []) if e["url"].startswith("http")}
-    for h, why in sorted(apis.items()):
-        if h != origin(url):
-            targets.append((h, f"API ({why.split(' ')[0]})"))
-    reachability = [reach(u, role) for u, role in targets]
-    step("reachability", reachability)
+    apis = {origin(e["url"]): e["base_from"] for e in (static or {}).get("endpoints", []) if e["url"].startswith("http")}
+    targets += [(h, f"API ({why.split(' ')[0]})") for h, why in sorted(apis.items()) if h != origin(url)]
+    res["reachability"] = [reach(u, role) for u, role in targets]
+    step("reachability", res["reachability"])
+    if not res["reachability"][0]["ok"]:
+        return stop("reachability", f"frontend {url} not reachable: {res['reachability'][0].get('error')}")
+    if static_err:
+        return stop("endpoints", static_err)
 
-    login = None
-    if reachability[0]["ok"]:
-        login = run_login(url, src, secrets, opts)
-    step("login", login)
-    step("endpoints", endpoints)
-    pages = find_pages(src, endpoints, url, app_urls, opts if llm else None, emit) if src else None
-    step("pages", pages)
-    return {"target": url, "source": str(src) if src else None, "reachability": reachability, "login": login,
-            "endpoints": endpoints, "pages": pages}
+    try:
+        res["login"] = run_login(url, src, secrets, opts)
+    except Exception as e:
+        return stop("login", f"{type(e).__name__}: {e}")
+    step("login", res["login"])
+    if res["login"]["verdict"] != "OK":
+        down = [r["url"] for r in res["reachability"][1:] if not r["ok"]]
+        hint = f" (API not reachable: {', '.join(down)})" if down else ""
+        return stop("login", f"login {res['login']['verdict']}: {res['login']['reason']}{hint}")
+
+    try:
+        res["endpoints"] = find_endpoints(src, url, api_url, opts if llm else None, emit) if (src and llm) else static
+    except Exception as e:
+        return stop("endpoints", f"{type(e).__name__}: {e}")
+    step("endpoints", res["endpoints"])
+    try:
+        res["pages"] = find_pages(src, res["endpoints"], url, app_urls, opts if llm else None, emit) if src else None
+    except Exception as e:
+        return stop("pages", f"{type(e).__name__}: {e}")
+    step("pages", res["pages"])
+    res["status"] = "done"
+    return res

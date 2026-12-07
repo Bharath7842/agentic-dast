@@ -1,23 +1,20 @@
 """Playwright session + LangChain tools for the login agent.
 
-Credentials never reach the LLM: the agent types placeholders ({{USERNAME}}, {{PASSWORD}}, {{OTP}}, {{<FIELD>}}),
+Credentials never reach the LLM: the agent types placeholders ({{USERNAME}}, {{PASSWORD}}),
 `Secrets.fill` swaps in the real values at the last moment, and `Secrets.redact` scrubs every tool output and log.
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
 import json
 import queue
 import re
-import struct
 import threading
 import time
 from concurrent.futures import Future
 from pathlib import Path
-from urllib.parse import urljoin
+from typing import Callable
+from urllib.parse import urljoin, urlsplit
 
 from langchain_core.tools import tool
 from playwright.sync_api import Browser, Error as PWError, Locator, TimeoutError as PWTimeout
@@ -35,30 +32,35 @@ def q(v: str) -> str:
 PLACEHOLDER = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
 
-def totp(secret: str, step: int = 30, digits: int = 6) -> str:
-    """RFC 6238 code for an authenticator-app secret (base32)."""
-    s = secret.replace(" ", "").upper()
-    key = base64.b32decode(s + "=" * (-len(s) % 8))
-    h = hmac.new(key, struct.pack(">Q", int(time.time()) // step), hashlib.sha1).digest()
-    o = h[-1] & 0x0F
-    return str((struct.unpack(">I", h[o:o + 4])[0] & 0x7FFFFFFF) % 10 ** digits).zfill(digits)
+# Only username/email + password logins are supported. These end a login attempt as BLOCKED (cancelled):
+CAPTCHA = ('iframe[src*="recaptcha/api2/anchor"], iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha.com"], '
+           'iframe[src*="challenges.cloudflare.com"], .g-recaptcha, .h-captcha, .cf-turnstile, img[alt*="captcha" i], '
+           'input[name*="captcha" i], input[id*="captcha" i]')
+OTP_INPUT = 'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="totp" i], input[name*="mfa" i]'
+CODE_INPUT = ('input[inputmode="numeric"], input[maxlength="4"], input[maxlength="6"], input[maxlength="8"], '
+              'input[name*="code" i], input[id*="code" i], input[placeholder*="code" i]')
+OTP_TEXT = re.compile(r"(?i)\b(one[- ]time (?:pass)?code|verification code|enter (?:the )?(?:\d-digit )?code|otp|2fa|two[- ](?:factor|step)|"
+                      r"authenticator app|sms code|security code|multi[- ]factor)\b")
+IDP_HOST = re.compile(r"(?i)login\.microsoftonline|accounts\.google|okta|auth0|onelogin|pingidentity|amazoncognito|"
+                      r"/realms/|/adfs/|/saml|/oauth2?/authorize|/protocol/openid-connect|uaepass|login\.gov")
+SSO_TEXT = re.compile(r"(?i)\b(sign in with|log ?in with|continue with|single sign[- ]on|\bsso\b)")
+# single-session apps: "you are logged in elsewhere / please log in again" -> log in again
+RELOGIN = re.compile(r"(?i)(already (?:logged|signed) in|logged in (?:on|from|elsewhere)|another (?:device|session|browser|location)|"
+                     r"session (?:has )?(?:expired|ended|terminated|replaced|timed out)|(?:log|sign) ?in again|re-?login|"
+                     r"concurrent (?:login|session)|active session)")
 
 
 class Secrets:
-    def __init__(self, username: str, password: str, fields: dict[str, str] | None = None, totp_secret: str | None = None):
+    def __init__(self, username: str, password: str):
         self.values = {"USERNAME": username, "PASSWORD": password}
-        self.values.update({k.upper(): v for k, v in (fields or {}).items()})
-        self.totp_secret = totp_secret
 
     @property
     def placeholders(self) -> list[str]:
-        return [f"{{{{{k}}}}}" for k in self.values] + (["{{OTP}}"] if self.totp_secret else [])
+        return [f"{{{{{k}}}}}" for k in self.values]
 
     def fill(self, text: str) -> str:
         def sub(m):
             k = m.group(1)
-            if k == "OTP" and self.totp_secret:
-                return totp(self.totp_secret)
             if k not in self.values:
                 raise ValueError(f"unknown placeholder {{{{{k}}}}}; use one of {', '.join(self.placeholders)}")
             return self.values[k]
@@ -77,8 +79,11 @@ class Secrets:
 class Session:
     """One browser context: page, network log, and a replayable trace of the actions that succeeded."""
 
-    def __init__(self, browser: Browser, secrets: Secrets, http_credentials: dict | None = None):
+    def __init__(self, browser: Browser, secrets: Secrets, http_credentials: dict | None = None,
+                 on_submit: Callable[[], bool] | None = None):
         self.secrets = secrets
+        self.on_submit = on_submit or (lambda: True)     # counts login submits; False = attempt limit reached
+        self.armed = False                               # a password was typed and not yet submitted
         self.context = browser.new_context(http_credentials=http_credentials, ignore_https_errors=True)
         self.page = self.context.new_page()
         self.network: list[dict] = []
@@ -134,7 +139,10 @@ class Session:
 
     def goto(self, url: str) -> str:
         url = urljoin(self.page.url if self.page.url.startswith("http") else url, url)
-        resp = self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        try:
+            resp = self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        except PWError:                                 # slow page or one-off network glitch: one retry
+            resp = self.page.goto(url, wait_until="domcontentloaded", timeout=45000)
         self.last_status = resp.status if resp else None
         self.settle()
         self.trace.append({"action": "goto", "url": url})
@@ -207,7 +215,7 @@ class Session:
 
     def fill(self, loc: dict, text: str) -> str:
         if "{{PASSWORD}}" in text:
-            self.before, self.submit_mark = self.storage(), len(self.network)
+            self.before, self.submit_mark, self.armed = self.storage(), len(self.network), True
         self.act(loc, {"action": "fill", "text": text}, lambda el: el.fill(self.secrets.fill(text), timeout=5000))
         return "ok"
 
@@ -216,15 +224,51 @@ class Session:
                  lambda el: el.select_option(label=self.secrets.fill(option), timeout=5000))
         return "ok"
 
+    def submitting(self):
+        """A click/press after typing the password is a login attempt: counted, and refused past the limit."""
+        if self.armed:
+            if not self.on_submit():
+                raise ValueError("login attempt limit reached: no more submits allowed")
+            self.armed = False
+
     def click(self, loc: dict) -> str:
+        self.submitting()
         self.act(loc, {"action": "click"}, lambda el: el.click(timeout=5000))
         self.settle()
         return f"ok: url={self.page.url}"
 
     def press(self, loc: dict, key: str) -> str:
+        if key.lower() in ("enter", "return"):
+            self.submitting()
         self.act(loc, {"action": "press", "key": key}, lambda el: el.press(key, timeout=5000))
         self.settle()
         return f"ok: url={self.page.url}"
+
+    def blocked(self, target_url: str) -> str | None:
+        """Why this page cannot be logged into with username/email + password, or None."""
+        p = self.page
+        try:
+            cap = p.locator(CAPTCHA)
+            if any(cap.nth(i).is_visible() for i in range(min(cap.count(), 5))):
+                return "CAPTCHA on the login page"
+            visible = lambda sel: (lambda l: any(l.nth(i).is_visible() for i in range(min(l.count(), 5))))(p.locator(sel))
+            if visible(OTP_INPUT) or (self.before is not None and not self.password_visible()
+                                      and OTP_TEXT.search(self.visible_text()) and visible(CODE_INPUT)):
+                return "one-time code (OTP / 2FA) required"
+        except PWError:
+            return None
+        here, there = urlsplit(p.url), urlsplit(target_url)
+        if here.netloc and here.netloc != there.netloc and IDP_HOST.search(p.url):
+            return f"SSO login (redirected to {here.netloc})"
+        if self.before is None and not self.password_visible() and SSO_TEXT.search(self.visible_text()):
+            pwd_later = p.locator("input[type=email], input[type=text]").count()
+            if not pwd_later:
+                return "SSO-only login (no username/password form)"
+        return None
+
+    def relogin_message(self) -> str | None:
+        m = RELOGIN.search(self.visible_text())
+        return m.group(0) if m else None
 
     def replay(self, steps: list[dict]) -> str | None:
         """Run a recorded trace; returns the error that stopped it, if any."""

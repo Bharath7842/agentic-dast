@@ -299,7 +299,8 @@ def find_pages(root: Path, rep: dict, frontend_url: str | None = None, app_urls:
 def llm_pages(root: Path, raw: list[dict], o, emit: Callable) -> list[dict]:
     """Router-like files where no page was found: the LLM lists page routes; each must be written at its line."""
     from pydantic import BaseModel, Field
-    from .scan import ask, code_files, llm_model, numbered, verify
+    from .llm import LLM
+    from .scan import ask, code_files, numbered, verify
 
     class Pg(BaseModel):
         path: str = Field(description="page URL path exactly as written in the code, e.g. /settings or users/:id")
@@ -318,7 +319,8 @@ def llm_pages(root: Path, raw: list[dict], o, emit: Callable) -> list[dict]:
         score = len(ROUTERISH.findall(text))
         if score >= 4 and re.search(r"[\"'`]/[\w-]", text):
             cands.append((score, rel, text))
-    model, out = llm_model(o), []
+    o.llm = o.llm or LLM(o.provider, o.model, emit)
+    model, out = o.llm.ensure(), []
     for _, rel, text in sorted(cands, reverse=True)[:10]:
         lines = text.splitlines()
         emit("llm_file", file=rel, step="pages")

@@ -9,7 +9,7 @@ from urllib.parse import parse_qs
 
 import pytest
 
-from agentic_dast.browser import Secrets, totp
+from agentic_dast.browser import Secrets
 from agentic_dast.login import Opts, run_login
 
 USER, PASSWORD = "alice@example.com", "S3cret-Pass!"
@@ -23,6 +23,8 @@ FORM = """<!doctype html><html><body><h1>Sign in</h1>{err}
 
 class App(BaseHTTPRequestHandler):
     sessions: set = set()
+    mode = {"captcha": False, "otp": False, "relogin_once": False}
+    posts = []
 
     def log_message(self, *a):
         pass
@@ -41,10 +43,17 @@ class App(BaseHTTPRequestHandler):
             if sid in self.sessions:
                 return self.send(200, "<h1>Dashboard</h1><p>Welcome back</p>")
             return self.send(302, headers=[("Location", "/login")])
-        self.send(200, FORM.format(err=""))
+        extra = '<div class="g-recaptcha" style="width:300px;height:80px">captcha</div>' if self.mode["captcha"] else ""
+        self.send(200, FORM.format(err=extra))
 
     def do_POST(self):
         f = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        self.posts.append(f.get("password", [""])[0])
+        if f.get("email") == [USER] and f.get("password") == [PASSWORD] and self.mode["otp"]:
+            return self.send(200, '<h1>Verify</h1><p>Enter the 6-digit verification code</p><input name="otp" autocomplete="one-time-code">')
+        if f.get("email") == [USER] and f.get("password") == [PASSWORD] and self.mode["relogin_once"]:
+            self.mode["relogin_once"] = False
+            return self.send(200, FORM.format(err="<p>You are already logged in on another device. Please log in again.</p>"))
         if f.get("email") == [USER] and f.get("password") == [PASSWORD]:
             sid = rnd.token_hex(8)
             self.sessions.add(sid)
@@ -125,10 +134,6 @@ def test_git_source_clone_update_and_ref(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         login.resolve_source(url, ref="no-such-branch")
 
-
-def test_totp_known_vector(monkeypatch):
-    monkeypatch.setattr("time.time", lambda: 59)                 # RFC 6238 test vector, SHA-1, 8 digits -> 94287082
-    assert totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", digits=8) == "94287082"
 
 
 def test_reachability_up_and_down(site):
@@ -215,3 +220,46 @@ def test_folder_routers_pages_and_api_routes(tmp_path):
     assert not any("_app" in p or "/api" in p for _, p in got)
     assert res["apps"]["web"]["base"] == "http://localhost:3000"           # framework default dev port
     assert res["apps"]["kit"]["base"] == "http://localhost:5173"
+
+
+def test_wrong_password_three_attempts_then_failed(site, tmp_path):
+    App.posts.clear()
+    res = run(site, tmp_path, "Wrong-Pass-1")
+    assert res["verdict"] == "FAILED" and res["attempts"] == 3 and len(App.posts) == 3
+    assert "after 3 attempt" in res["reason"]
+
+
+def test_captcha_cancels_without_submitting(site, tmp_path):
+    App.posts.clear()
+    App.mode["captcha"] = True
+    try:
+        res = run(site, tmp_path, PASSWORD)
+    finally:
+        App.mode["captcha"] = False
+    assert res["verdict"] == "BLOCKED" and "CAPTCHA" in res["reason"] and not App.posts
+
+
+def test_one_time_code_after_submit_cancels(site, tmp_path):
+    App.mode["otp"] = True
+    try:
+        res = run(site, tmp_path, PASSWORD)
+    finally:
+        App.mode["otp"] = False
+    assert res["verdict"] == "BLOCKED" and "one-time code" in res["reason"] and res["attempts"] == 1
+
+
+def test_logged_in_elsewhere_logs_in_again(site, tmp_path):
+    App.mode["relogin_once"] = True
+    res = run(site, tmp_path, PASSWORD)
+    assert res["verdict"] == "OK" and res["attempts"] == 2
+
+
+def test_grammar_download_failure_stops(tmp_path, monkeypatch):
+    import json
+    import dast_core
+    import agentic_dast.scan as scan
+    fake = {"root": "", "files_parsed": 0, "languages": {"cobol": {"files": 0, "server_routes": 0, "client_calls": 0, "no_grammar": 4}},
+            "endpoints": [], "hints": [], "quiet_files": [], "mounts": [], "pages": [], "gaps": []}
+    monkeypatch.setattr(dast_core, "endpoints", lambda *a: json.dumps(fake))
+    with pytest.raises(scan.GrammarError, match="cobol"):
+        scan.find_endpoints(tmp_path)
