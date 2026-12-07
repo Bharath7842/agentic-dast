@@ -1,0 +1,25 @@
+[
+  {
+    "regex": "@WebServlet\\s*\\(\\s*urlPatterns\\s*=\\s*\\{\\s*\"(?P<path>[^\\\"]+)\"\\s*\\}\\s*\\)(?:\\s*\\(\\s*method\\s*=\\s*\\{\\s*([A-Z_]+)\\s*\\}\\s*\\))?",
+    "exts": [
+      ".java"
+    ],
+    "learned_from": "servlet/src/main/java/shop/OrderServlet.java",
+    "examples": [
+      "@WebServlet(urlPatterns = {\"/api/orders\"})",
+      "@WebServlet(urlPatterns = {\"/api/orders\"})"
+    ]
+  },
+  {
+    "regex": "if\\s*\\(\\s*req\\.url\\s*===\\s*'(?P<path>[^']*)'\\s*(?:&&\\s*req\\.method\\s*===\\s*'(?P<method>[^']*)')?\\s*\\)\\s*\\{",
+    "exts": [
+      ".js"
+    ],
+    "learned_from": "node-raw/server.js",
+    "examples": [
+      "if (req.url === '/api/items' && req.method === 'GET') {",
+      "} else if (req.url === '/api/items' && req.method === 'POST') {",
+      "} else if (req.url === '/status') {"
+    ]
+  }
+]
