@@ -4,7 +4,8 @@
     agentic-dast endpoints --source DIR|GIT_URL [--ref BRANCH]                          # step 3 only (no app needed)
     agentic-dast pages     --source DIR|GIT_URL [--url URL] [--app-url NAME=URL]         # step 4 only: frontend page URLs
     agentic-dast login     --url URL [--source DIR|GIT_URL] --user NAME [--agent] [--headed]
-    LLM: --llm-provider ollama|claude-cli [--model M]; the other provider is the backup
+    agentic-dast plan      --source DIR|GIT_URL --endpoint "METHOD /path" [--run-id ID | --url URL --user NAME]
+    LLM: --llm-provider ollama|claude-cli [--model M]; the other provider is the backup                # step 5: OWASP API test plan
     agentic-dast map       --source DIR|GIT_URL                                          # login locators found in source
     agentic-dast serve     [--port 8000]                                                 # POST /scans, GET /scans/{id}
 
@@ -30,6 +31,7 @@ from pydantic import BaseModel
 from .browser import Secrets
 from .login import Opts, is_git_url, login_map, resolve_source, run_login
 from .pages import find_pages
+from .plan import run_plan, run_plan_many
 from .scan import find_endpoints, origin, run_scan
 
 # ---- REST API ---------------------------------------------------------------------------------------------------
@@ -98,6 +100,20 @@ def list_endpoints(body: EndpointsIn) -> dict:
         raise HTTPException(503, f"{type(e).__name__}: {e}")
 
 
+class PlanIn(BaseModel):
+    source_path: str                        # local folder or git URL (the handler source is required)
+    endpoint: str | None = None             # e.g. "GET /api/v1/documents/{id}/download"; omit when using `top`
+    top: int | None = None                  # plan the first N discovered endpoints automatically instead of one
+    source_ref: str | None = None
+    api_url: str | None = None
+    target_url: str | None = None           # frontend URL to log in to for a fresh session (optional)
+    username: str | None = None             # with target_url: log in now (password from DAST_PASSWORD env)
+    run_id: str | None = None               # reuse the session captured by a prior login run instead
+    llm_provider: str = "ollama"
+    model: str | None = None
+    reveal_token: bool = False              # test-env opt-in: embed the real captured token instead of a placeholder
+
+
 class PagesIn(EndpointsIn):
     app_urls: dict[str, str] = {}
 
@@ -112,6 +128,29 @@ def list_pages(body: PagesIn) -> dict:
     o = Opts(model=body.model, provider=body.llm_provider) if body.llm else None
     try:
         return find_pages(src, find_endpoints(src, body.frontend_url, body.api_url), body.frontend_url, body.app_urls, o)
+    except Exception as e:
+        raise HTTPException(503, f"{type(e).__name__}: {e}")
+
+
+@api.post("/plan")
+def api_plan(body: PlanIn) -> dict:
+    """Step 5: OWASP API Security Top 10 (2023) test plan with fire-ready payloads for one endpoint."""
+    try:
+        src = resolve_source(body.source_path, body.source_ref)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    secrets = None
+    if body.username and body.target_url:
+        secrets = Secrets(body.username, os.getenv("DAST_PASSWORD", ""))     # password never comes in the request body
+    opts = Opts(model=body.model, provider=body.llm_provider, ref=body.source_ref)
+    try:
+        if body.top:
+            return run_plan_many(src, opts, url=body.target_url, secrets=secrets, limit=body.top,
+                                 api_url=body.api_url, run_id=body.run_id, frontend_url=body.target_url,
+                                 reveal_token=body.reveal_token)
+        return run_plan(src, body.endpoint, opts, url=body.target_url, secrets=secrets,
+                        api_url=body.api_url, run_id=body.run_id, frontend_url=body.target_url,
+                        reveal_token=body.reveal_token)
     except Exception as e:
         raise HTTPException(503, f"{type(e).__name__}: {e}")
 
@@ -196,6 +235,11 @@ def main(argv: list[str] | None = None):
     sc = sub.add_parser("scan", help="step 1 reachability, step 2 login, step 3 REST endpoints from source")
     source_args(sc, True)
     login_args(sc)
+    sc.add_argument("--endpoint", help='also run step 5 on this endpoint after login, e.g. "GET /api/v1/x/{id}", '
+                    "reusing the session this scan just captured (one continuous run of all 5 steps)")
+    sc.add_argument("--reveal-token", action="store_true",
+                    help="step 5 only: embed the real captured token in requests instead of a placeholder "
+                         "(test environments only)")
     ep = sub.add_parser("endpoints", help="list REST endpoints found in the source code (any language)")
     source_args(ep, True)
     ep.add_argument("--url", help="frontend URL (used for the base URL when nothing better is known)")
@@ -205,6 +249,18 @@ def main(argv: list[str] | None = None):
     lg = sub.add_parser("login", help="log in with a browser agent and verify it")
     source_args(lg, False)
     login_args(lg)
+    pl = sub.add_parser("plan", help="step 5: OWASP API test plan with payloads for one endpoint")
+    source_args(pl, True)
+    pl.add_argument("--endpoint", help='the endpoint to test, e.g. "GET /api/v1/documents/{id}/download"')
+    pl.add_argument("--top", type=int, help="automatically plan the first N discovered endpoints instead of one "
+                    "(e.g. --top 10); one shared login/session for all of them")
+    pl.add_argument("--run-id", help="reuse the session from a prior login run instead of logging in again")
+    pl.add_argument("--url", help="frontend URL to log in to now, for a fresh session (optional)")
+    pl.add_argument("--user", help="username/email to log in with (password from DAST_PASSWORD or prompt)")
+    pl.add_argument("--headed", action="store_true", help="show the browser window during login")
+    pl.add_argument("--max-actions", type=int, default=Opts.max_actions, help="max reviewer tool calls")
+    pl.add_argument("--reveal-token", action="store_true",
+                    help="embed the real captured token in requests instead of a placeholder (test environments only)")
     m = sub.add_parser("map", help="print the login locator map found in the source code")
     source_args(m, True)
     sv = sub.add_parser("serve", help="run the REST API")
@@ -239,6 +295,31 @@ def run_cli(a):
                              Opts(model=a.model, provider=a.llm_provider) if a.llm else None, emit)
         print(json.dumps(rep, indent=2) if a.json else endpoints_table(rep))
         return
+    if a.cmd == "plan":
+        emit = None if a.json else (lambda kind, **d: print_event({"kind": kind, **d}))
+        src = resolve_source(a.source, a.ref, interactive=True)
+        secrets = None
+        if a.user:
+            secrets = Secrets(a.user, os.getenv("DAST_PASSWORD") or getpass.getpass("password: "))
+        opts = Opts(model=a.model, provider=a.llm_provider, headless=not a.headed, max_actions=a.max_actions,
+                    on_event=None if a.json else print_event, ref=a.ref, interactive=True)
+        if a.top:
+            rep = run_plan_many(src, opts, emit, limit=a.top, url=a.url, secrets=secrets, api_url=a.api_url,
+                                run_id=a.run_id, reveal_token=a.reveal_token)
+            print(json.dumps(rep, indent=2, default=str) if a.json else
+                 (plan_batch_table(rep) if not rep.get("need_endpoint") else f"\n   {rep['reason']}"))
+            return
+        rep = run_plan(src, a.endpoint, opts, emit, url=a.url, secrets=secrets, api_url=a.api_url, run_id=a.run_id,
+                       reveal_token=a.reveal_token)
+        if a.json:
+            print(json.dumps(rep, indent=2, default=str))
+        elif rep.get("need_endpoint"):
+            rows = [[e["method"], e.get("url") or e["path"], e["found_in"]] for e in rep["endpoints"]]
+            print(table(["METHOD", "URL / PATH", "FOUND IN"], rows, [7, 80, 22]))
+            print(f"\n   {rep['reason']}")
+        else:
+            print(plan_table(rep))
+        return
     password = os.getenv("DAST_PASSWORD") or getpass.getpass("password: ")
     secrets = Secrets(a.user, password)
     opts = Opts(model=a.model, provider=a.llm_provider, headless=not a.headed, max_actions=a.max_actions,
@@ -246,7 +327,12 @@ def run_cli(a):
     if a.cmd == "login":
         res = run_login(a.url, a.source, secrets, opts)
         res.pop("events", None)
-        print(json.dumps(res, indent=2) if a.json else summary(res, a.user, a.url))
+        if a.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(summary(res, a.user, a.url))
+            print(heading("Budget"))
+            print(budget_table(res.get("budget") or {}))
         sys.exit(0 if res["verdict"] == "OK" else 1)
 
     def on_step(name, data):                      # print each step as soon as it is done
@@ -268,11 +354,43 @@ def run_cli(a):
         elif name == "pages":
             print(heading("Step 4: Frontend pages in the source code"))
             print(pages_table(data) if data else "   no source given", flush=True)
+        elif name == "budget":
+            print(heading("Budget"))
+            print(budget_table(data), flush=True)
         elif name == "stopped":
             print(heading(f"STOPPED at {data['stopped_at']}"))
             print(f"   ❌ {data['reason']}", flush=True)
+            if data.get("budget"):
+                print(heading("Budget"))
+                print(budget_table(data["budget"]), flush=True)
 
     res = run_scan(a.url, a.source, secrets, opts, on_step, a.api_url, a.llm, dict(x.split("=", 1) for x in a.app_url))
+    if getattr(a, "endpoint", None):                      # step 5, continuing in the same run with the session just captured
+        if not a.json:
+            print(heading("Step 5: OWASP API test plan"))
+        if res.get("login") and res["login"].get("verdict") == "OK":
+            plan_opts = Opts(model=a.model, provider=a.llm_provider, max_actions=a.max_actions,
+                             on_event=None if a.json else print_event, ref=a.ref, interactive=True)
+            plan_emit = None if a.json else (lambda kind, **d: print_event({"kind": kind, **d}))
+            res["plan"] = run_plan(a.source, a.endpoint, plan_opts, plan_emit,
+                                   run_id=Path(res["login"]["artifacts"]).name, api_url=a.api_url,
+                                   reveal_token=a.reveal_token)
+            if not a.json:
+                if res["plan"].get("need_endpoint"):
+                    rows = [[e["method"], e.get("url") or e["path"], e["found_in"]] for e in res["plan"]["endpoints"]]
+                    print(table(["METHOD", "URL / PATH", "FOUND IN"], rows, [7, 80, 22]))
+                    print(f"\n   {res['plan']['reason']}")
+                else:
+                    print(plan_table(res["plan"]))
+        else:
+            res["plan"] = None
+            if not a.json:
+                print(f"   skipped: login was {(res.get('login') or {}).get('verdict', 'n/a')}, "
+                     "no session to build authenticated requests with")
+        res["budget"] = merge_budgets(res.get("budget") or {}, (res.get("plan") or {}).get("budget") or {})
+        if not a.json:
+            print(heading("Total budget (scan + step 5)"))
+            print(budget_table(res["budget"]))
     if a.json:
         print(json.dumps(res, indent=2, default=str))
     sys.exit(0 if res["status"] == "done" else 1)
@@ -288,6 +406,34 @@ def table(headers: list[str], rows: list[list[str]], widths: list[int]) -> str:
     w = [min(max([len(h)] + [len(r[i]) for r in rows]), widths[i]) for i, h in enumerate(headers)]
     line = lambda cells: "   " + "  ".join(cut(c, w[i]).ljust(w[i]) for i, c in enumerate(cells)).rstrip()
     return "\n".join([line(headers), "   " + "  ".join("-" * x for x in w)] + [line(r) for r in rows])
+
+
+def budget_table(budget: dict) -> str:
+    """Tokens (and, for claude-cli, real dollar cost) spent on LLM calls. Ollama is local: always free, tokens only."""
+    rows = [[p, str(u.get("calls", 0)), f"{u.get('input_tokens', 0):,}", f"{u.get('output_tokens', 0):,}",
+            "free (local)" if p == "ollama" else f"${u.get('cost_usd', 0.0):.4f}"]
+           for p, u in budget.items() if p != "total_cost_usd" and isinstance(u, dict)]
+    if not rows:
+        return "   no LLM calls were made"
+    out = [table(["PROVIDER", "CALLS", "INPUT TOK", "OUTPUT TOK", "COST"], rows, [12, 7, 12, 12, 14])]
+    note = " (ollama is free/local; only claude-cli is billed)" if "ollama" in budget and "claude-cli" in budget else ""
+    out.append(f"   total cost: ${budget.get('total_cost_usd', 0.0):.4f}{note}")
+    return "\n".join(out)
+
+
+def merge_budgets(*budgets: dict) -> dict:
+    """Combine budgets from separate LLM instances (e.g. scan's own + a chained step 5's) into one grand total."""
+    out: dict = {}
+    for b in budgets:
+        for p, u in (b or {}).items():
+            if p == "total_cost_usd" or not isinstance(u, dict):
+                continue
+            acc = out.setdefault(p, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0})
+            for f in ("calls", "input_tokens", "output_tokens"):
+                acc[f] += u.get(f, 0)
+            acc["cost_usd"] += u.get("cost_usd", 0.0)
+    out["total_cost_usd"] = round(sum(u["cost_usd"] for u in out.values()), 6)
+    return out
 
 
 def reach_table(results: list[dict]) -> str:
@@ -342,6 +488,52 @@ def endpoints_table(rep: dict) -> str:
     out += [f"   note: {g}" for g in rep["gaps"]]
     out.append("   FOUND IN: server = backend route, client = called by frontend code, spec = OpenAPI file, "
                "rule = learned rule, llm = found by the LLM (line verified)")
+    return "\n".join(out)
+
+
+def plan_table(plan: dict) -> str:
+    sess = plan["session"]
+    auth = f"auth: {sess['auth_header_name']}" if sess["captured"] else "no auth captured (requests unauthenticated)"
+    out = [heading(f"Step 5: OWASP API test plan — {plan['endpoint']}"),
+           f"   standard: {plan['standard']}",
+           f"   url:      {plan['url'] or '(unknown host)'}",
+           f"   handler:  {plan['handler_loc'] or '(unknown)'}",
+           f"   session:  base {plan['base_host'] or '(unknown)'}; {auth}"]
+    if plan.get("summary"):
+        out.append(f"   summary:  {plan['summary']}")
+    if plan.get("trace"):
+        out += ["", "   input → sink:"] + [f"     - {s}" for s in plan["trace"]]
+    rows = [[t["api_category"], t["name"], ", ".join(t["cwe"]), str(len(t.get("requests", [])))] for t in plan["tests"]]
+    out += ["", table(["OWASP", "TEST", "CWE", "REQS"], rows, [6, 46, 20, 5]) if rows else "   no tests grounded in the code"]
+    for i, t in enumerate(plan["tests"], 1):
+        out.append(f"\n   {i}. {t['name']}  [{t['api_category']} {t['title']}]")
+        out.append(f"      why: {t.get('why', '')}")
+        out.append(f"      evidence: {', '.join(t.get('evidence', []))}")
+        for r in t.get("requests", [])[:6]:
+            out.append(f"      $ {r['curl']}")
+    if plan.get("ruled_out"):
+        out += ["", "   ruled out: " + "; ".join(f"{r.get('category', '?')} ({r.get('reason', '')})" for r in plan["ruled_out"])]
+    out += ["", f"   details: {plan['artifacts']}/plan.md   (JSON: plan.json; session: session.json, gitignored)"]
+    if "budget" in plan:                   # omitted when plan_table is reused per-endpoint inside plan_batch_table
+        out += ["", heading("Budget"), budget_table(plan["budget"])]
+    return "\n".join(out)
+
+
+def plan_batch_table(batch: dict) -> str:
+    sess = batch["session"]
+    auth = f"auth: {sess['auth_header_name']}" if sess["captured"] else "no auth captured (requests unauthenticated)"
+    out = [heading(f"Step 5: OWASP API test plan — {batch['count']} endpoint(s)"),
+           f"   standard: {batch['standard']}", f"   session:  {auth}"]
+    rows = [[p["endpoint"][:7], p["endpoint"], str(len(p["tests"])), str(len(p["ruled_out"]))] for p in batch["endpoints"]]
+    out += ["", table(["#", "ENDPOINT", "TESTS", "RULED OUT"], [[str(i + 1), r[1], r[2], r[3]] for i, r in enumerate(rows)],
+                      [3, 60, 5, 9])]
+    for i, p in enumerate(batch["endpoints"], 1):
+        out.append(f"\n{'=' * 3} {i}. {p['endpoint']} {'=' * 3}")
+        sub = {**p, "session": sess, "base_host": "", "standard": batch["standard"], "artifacts": batch["artifacts"]}
+        out.append(plan_table(sub))
+    out += ["", f"   details: {batch['artifacts']}/plan.md   (JSON: plan.json; session: session.json, gitignored)"]
+    if "budget" in batch:
+        out += ["", heading("Budget"), budget_table(batch["budget"])]
     return "\n".join(out)
 
 

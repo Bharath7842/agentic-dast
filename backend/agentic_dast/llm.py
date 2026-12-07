@@ -98,7 +98,9 @@ class ChatClaudeCLI(BaseChatModel):
     def bind_tools(self, tools: list, **kwargs: Any):
         return self.model_copy(update={"tools": [convert_to_openai_tool(t)["function"] for t in tools]})
 
-    def _call(self, system: str, prompt: str) -> str:
+    def _call(self, system: str, prompt: str) -> tuple[str, dict]:
+        """(result text, usage) -- usage = {"input_tokens", "output_tokens", "cost_usd"} straight from the CLI's own
+        JSON (it already prices cache writes/reads correctly; no pricing table of our own is needed)."""
         cmd = ["claude", "-p", "--model", self.model, "--output-format", "json", "--no-session-persistence", "--tools", "",
                "--max-budget-usd", str(self.budget), "--setting-sources", "project", "--strict-mcp-config",
                "--disable-slash-commands", "--system-prompt", system]
@@ -114,13 +116,20 @@ class ChatClaudeCLI(BaseChatModel):
             raise RuntimeError(f"claude CLI gave no JSON (exit {r.returncode}): {(r.stderr or r.stdout)[:200]}")
         if d.get("is_error") or not str(d.get("result") or "").strip():
             raise RuntimeError(f"claude CLI error: {str(d.get('result') or d.get('subtype'))[:200]}")
-        return str(d["result"])
+        u = d.get("usage") or {}
+        usage = {"input_tokens": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0)
+                                 + (u.get("cache_read_input_tokens") or 0),
+                 "output_tokens": u.get("output_tokens") or 0, "cost_usd": d.get("total_cost_usd") or 0.0}
+        return str(d["result"]), usage
 
     def _generate(self, messages: list[BaseMessage], stop=None, run_manager=None, **kwargs: Any) -> ChatResult:
         system = "\n".join(str(m.content) for m in messages if isinstance(m, SystemMessage)) + PROTOCOL
         prompt, names, obj, err = render(messages, self.tools), {t["name"] for t in self.tools}, None, ""
+        spent = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
         for attempt in range(2):                                   # an unparseable answer is re-asked once
-            text = self._call(system, prompt + (f"\n\n(Your previous reply was not one valid JSON object: {err}. Reply again.)" if attempt else ""))
+            text, usage = self._call(system, prompt + (f"\n\n(Your previous reply was not one valid JSON object: {err}. Reply again.)" if attempt else ""))
+            for k in spent:
+                spent[k] += usage[k]                                # every attempt was billed, even an unparseable one
             obj = parse_reply(text)
             if obj is not None:
                 break
@@ -135,7 +144,10 @@ class ChatClaudeCLI(BaseChatModel):
                     args = json.loads(args, strict=False) if args.strip().startswith("{") else {}
                 calls.append({"name": c["name"], "args": dict(args), "id": uuid.uuid4().hex[:8], "type": "tool_call"})
         msg = AIMessage(content=str(obj.get("message") or ""), tool_calls=calls,
-                        additional_kwargs={"reasoning_content": str(obj.get("thought") or "")})
+                        additional_kwargs={"reasoning_content": str(obj.get("thought") or "")},
+                        usage_metadata={"input_tokens": spent["input_tokens"], "output_tokens": spent["output_tokens"],
+                                        "total_tokens": spent["input_tokens"] + spent["output_tokens"]},
+                        response_metadata={"model_provider": "claude-cli", "total_cost_usd": spent["cost_usd"]})
         return ChatResult(generations=[ChatGeneration(message=msg)])
 
 
@@ -186,6 +198,27 @@ class LLM:
         self.order = [(provider, model), (other, None)]
         self.ready: list[tuple[str, str | None]] = []
         self.checked = False
+        # token/cost budget, accumulated across every call this LLM made (ollama is local: cost is always 0)
+        self.usage: dict[str, dict] = {}
+
+    def track(self, provider: str | None, msg) -> None:
+        """Add one response's usage to the running budget. `provider` overrides the message's own
+        response_metadata["model_provider"] when known (e.g. a tool-calling stream where we know which model
+        answered); otherwise it's read from the message itself. A message with no usage info is a no-op."""
+        meta = getattr(msg, "usage_metadata", None) if msg is not None else None
+        if not meta:
+            return
+        p = provider or (getattr(msg, "response_metadata", None) or {}).get("model_provider") or "unknown"
+        u = self.usage.setdefault(p, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0})
+        u["calls"] += 1
+        u["input_tokens"] += meta.get("input_tokens") or 0
+        u["output_tokens"] += meta.get("output_tokens") or 0
+        u["cost_usd"] += (getattr(msg, "response_metadata", None) or {}).get("total_cost_usd") or 0.0
+
+    def budget(self) -> dict:
+        """{"ollama": {...}, "claude-cli": {...}, "total_cost_usd": N} -- only providers actually used appear."""
+        return {**{p: dict(u) for p, u in self.usage.items()},
+                "total_cost_usd": round(sum(u["cost_usd"] for u in self.usage.values()), 6)}
 
     def ensure(self) -> "LLM":
         """Check both providers once; raise LLMUnavailable if neither can answer."""
@@ -229,6 +262,7 @@ class LLM:
                     out = model.with_structured_output(schema, include_raw=True).invoke(messages)
                     if out.get("parsed") is None and out.get("parsing_error"):
                         raise RuntimeError(f"unparseable answer: {str(out['parsing_error'])[:120]}")
+                    self.track(p, out.get("raw"))
                     return out
                 except LLMUnavailable as e:
                     last = e

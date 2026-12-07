@@ -173,6 +173,7 @@ def run_login(url: str, source: str | Path | None, secrets: Secrets, opts: Opts 
     if opts.llm is None:
         opts.llm = LLM(opts.provider, opts.model, r.emit)
     s = sig = None
+    session_safe = None
     how, blocked, error, recipe = None, None, None, {"login_url": url, "steps": []}
     with sync_playwright() as pw:
         try:
@@ -214,6 +215,10 @@ def run_login(url: str, source: str | Path | None, secrets: Secrets, opts: Opts 
                 s.context.storage_state(path=str(r.out / "storage_state.json"))
                 recipe = {"login_url": url, "steps": s.trace}
                 (r.out / "network.json").write_text(json.dumps(secrets.redact_obj(s.network), indent=2))
+                sf, session_safe = session_info(s, url, (sig or {}).get("new_token_keys") or [])
+                session_full = sf
+                if session_full:                                    # sensitive (real token); runs/ is gitignored
+                    (r.out / "session.json").write_text(json.dumps(session_full, indent=2))
             (r.out / "recipe.json").write_text(json.dumps(recipe, indent=2))
         finally:
             for x in sessions:
@@ -224,6 +229,8 @@ def run_login(url: str, source: str | Path | None, secrets: Secrets, opts: Opts 
         "run_id": run_id, "verdict": verdict, "reason": reason, "how": how, "target": url, "landed": (sig or {}).get("url"),
         "attempts": r.submits, "signals": {k: v for k, v in (sig or {}).items() if k != "network"}, "agent_claim": s.claim if s else None,
         "recipe": recipe, "seconds": round(time.time() - t0, 1), "artifacts": str(r.out), "events": r.events,
+        "session": session_safe,            # token-free marker; the real token is only in the gitignored session.json
+        "budget": opts.llm.budget() if opts.llm else {},   # tokens/cost this login spent; ollama is local, cost is always 0
     })
     (r.out / "result.json").write_text(json.dumps(result, indent=2))
     return result
@@ -328,10 +335,12 @@ def agent_path(browser: Browser, url: str, source: Path | None, lmap: dict, r: R
                             r.emit("tool_call", name=c["name"], args=c["args"])
                         if m.type == "tool":
                             r.emit("tool_result", name=m.name, out=str(m.content)[:300])
-                        elif m.type == "ai" and m.content:
-                            r.emit("agent_says", text=str(m.content)[:300])
-                            if s.claim is None and not getattr(m, "tool_calls", None):
-                                s.claim = claim_from_text(str(m.content))   # small models often write the call as text
+                        elif m.type == "ai":
+                            llm.track(None, m)                    # provider read from the message itself
+                            if m.content:
+                                r.emit("agent_says", text=str(m.content)[:300])
+                                if s.claim is None and not getattr(m, "tool_calls", None):
+                                    s.claim = claim_from_text(str(m.content))   # small models often write the call as text
         except GraphRecursionError:
             r.emit("agent_stopped", why="step limit reached")
         except Exception as e:                           # model failed 3x on both providers: report, then verify
@@ -420,6 +429,34 @@ def signals(s: Session, login_url: str, lmap: dict) -> dict:
             "errors": errors, "auth_calls": [f"{n['method']} {urlsplit(n['url']).path} {n['status']}" for n in calls][:5],
             "auth_ok": auth_ok, "auth_rejected": auth_rejected, "new_cookies": new_cookies[:10], "new_token_keys": token_keys[:10],
             "password_change_page": change_pw}
+
+
+def session_info(s: Session, url: str, token_keys: list) -> tuple[dict | None, dict | None]:
+    """Build the replay session for step 5 from what the browser captured at login.
+    Returns (full, safe): `full` carries the real token (written only to the gitignored session.json);
+    `safe` is the token-free provenance put in result.json. Base host: the auth call's host, else the most
+    common authenticated API host, else the frontend origin."""
+    base = (s.auth or {}).get("host") or (sorted(s.api_hosts)[0] if s.api_hosts else origin(url))
+    if not s.auth and not s.api_hosts:
+        return None, {"captured": False, "base_host": base, "api_hosts": [], "note": "no authenticated API call seen"}
+    full = {
+        "base_host": base,
+        "api_hosts": sorted(s.api_hosts),
+        "auth_header_name": (s.auth or {}).get("header"),
+        "auth_scheme": (s.auth or {}).get("scheme"),
+        "token": (s.auth or {}).get("value"),          # sensitive
+        "token_keys": token_keys,                        # localStorage/session keys seen at login (e.g. refresh token)
+        "storage_state": "storage_state.json",
+        "login_url": url,
+    }
+    safe = {"captured": bool(s.auth), "base_host": base, "api_hosts": sorted(s.api_hosts),
+            "auth_header_name": full["auth_header_name"], "auth_scheme": full["auth_scheme"]}
+    return full, safe
+
+
+def origin(url: str) -> str:
+    u = urlsplit(url)
+    return f"{u.scheme}://{u.netloc}" if u.scheme and u.netloc else url
 
 
 def http_signals(s: Session) -> dict:

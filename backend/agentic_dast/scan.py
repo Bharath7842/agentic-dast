@@ -431,7 +431,7 @@ def run_scan(url: str, source: str | Path | None, secrets: Secrets, opts: Opts |
            "reachability": None, "login": None, "endpoints": None, "pages": None}
 
     def stop(where: str, why: str) -> dict:
-        res.update(status="stopped", stopped_at=where, reason=secrets.redact(why))
+        res.update(status="stopped", stopped_at=where, reason=secrets.redact(why), budget=opts.llm.budget() if opts.llm else {})
         step("stopped", res)
         return res
 
@@ -487,4 +487,6 @@ def run_scan(url: str, source: str | Path | None, secrets: Secrets, opts: Opts |
         return stop("pages", f"{type(e).__name__}: {e}")
     step("pages", res["pages"])
     res["status"] = "done"
+    res["budget"] = opts.llm.budget() if opts.llm else {}   # tokens/cost spent this scan: ollama is local, cost is always 0
+    step("budget", res["budget"])
     return res

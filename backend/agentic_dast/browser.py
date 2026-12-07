@@ -31,6 +31,11 @@ def q(v: str) -> str:
     return v.replace("\\", "\\\\").replace('"', '\\"')
 PLACEHOLDER = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
+# request headers that carry an auth token we can replay (lowercased, as Playwright reports them)
+AUTH_HEADER_NAME = {"authorization": "Authorization", "x-auth-token": "X-Auth-Token", "x-access-token": "X-Access-Token",
+                    "x-api-key": "X-Api-Key", "x-authorization": "X-Authorization"}
+AUTH_HEADERS = tuple(AUTH_HEADER_NAME)
+
 
 # Only username/email + password logins are supported. These end a login attempt as BLOCKED (cancelled):
 CAPTCHA = ('iframe[src*="recaptcha/api2/anchor"], iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha.com"], '
@@ -93,6 +98,8 @@ class Session:
         self.last_status: int | None = None
         self.claim: dict | None = None                # what the agent said in finish(); never trusted alone
         self.pending: dict = {}                       # in-flight document/xhr/fetch requests -> start time
+        self.auth: dict | None = None                 # captured auth for replay: {header, value, scheme, host}
+        self.api_hosts: set[str] = set()              # origins of authenticated xhr/fetch calls (API base candidates)
         self.context.on("response", self._on_response)
         self.context.on("request", self._on_request)
         self.context.on("requestfinished", self._on_done)
@@ -110,8 +117,31 @@ class Session:
             rt = r.request.resource_type
             if rt in ("document", "xhr", "fetch"):
                 self.network.append({"method": r.request.method, "url": self.secrets.redact(r.url), "status": r.status, "type": rt})
+                if rt in ("xhr", "fetch"):
+                    self._capture_auth(r.request)
         except PWError:
             pass
+
+    def _capture_auth(self, req):
+        """Record the auth header and API host from an authenticated API call, so step 5 can replay requests.
+        The token is a bearer/session value (not the user's password); it is persisted only to the gitignored run dir."""
+        try:
+            headers = req.headers or {}                                   # lowercased names in Playwright
+        except PWError:
+            return
+        o = urlsplit(req.url)
+        host = f"{o.scheme}://{o.netloc}" if o.scheme and o.netloc else None
+        if host and any(headers.get(h) for h in AUTH_HEADERS):
+            self.api_hosts.add(host)
+        if self.auth is not None:
+            return
+        for name in AUTH_HEADERS:
+            v = headers.get(name)
+            if not v:
+                continue
+            scheme = v.split(" ", 1)[0] if name == "authorization" and " " in v else ""
+            self.auth = {"header": AUTH_HEADER_NAME[name], "value": v, "scheme": scheme, "host": host}
+            return
 
     def close(self):
         try:
