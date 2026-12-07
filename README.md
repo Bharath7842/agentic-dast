@@ -144,12 +144,34 @@ uv run agentic-dast endpoints --source /path/to/app --llm      # also on `scan`
 
 The LLM's reasoning is printed live, like the login agent's.
 
+### Step 5: OWASP API test plan for one endpoint
+```bash
+# log in first for a live session, then plan one endpoint:
+DAST_PASSWORD=... uv run agentic-dast plan --source /path/to/app --url http://localhost:4200 --user alice \
+    --endpoint "GET /api/v1/documents/{id}/download"
+# or reuse the session captured by an earlier login run (no re-login):
+uv run agentic-dast plan --source /path/to/app --run-id 20261207-150848-060d --endpoint "GET /api/v1/x"
+# omit --endpoint to list the endpoints and pick one.
+```
+A **tool-using reviewer agent** (same machinery as the login agent) reads the handler at its `file:line` from step 3
+and **follows the request input through the services and repositories it calls** — `read_source`, `grep_source`,
+`list_source` — to decide, from the code, **which kinds of tests the endpoint needs**. It does not walk a fixed list:
+categories it finds no support for are reported as `ruled_out`. Each derived test is labelled with its **OWASP API
+Security Top 10 (2023)** category and turned into **fire-ready HTTP requests** — full URL, the auth header captured at
+login, and the attack payload in the right slot (path / query / body / header), with a copy-paste `curl`. For BOLA/BFLA
+it also emits an unauthenticated variant to prove the control. **Plan only: nothing is sent.**
+
+The session is captured at login (step 2): the auth header, token and API base host go to the run's **`session.json`**
+(sensitive, gitignored like `storage_state.json`). Plans show `{{ACCESS_TOKEN}}`, never the real token. Each run writes
+`runs/<id>/plan.json` and a readable `runs/<id>/plan.md` (§5 is the test plan with payloads).
+
 ### REST API
 | Endpoint | Does |
 |---|---|
 | `POST /scans` `{target_url, source_path, username, password, api_url?, llm?, ...}` | steps 1–3 |
 | `POST /endpoints` `{source_path, source_ref?, frontend_url?, api_url?, llm?, model?}` | step 3 only, no app or login needed |
 | `POST /pages` `{source_path, frontend_url?, app_urls?, llm?}` | step 4 only |
+| `POST /plan` `{source_path, endpoint, target_url?, username?, run_id?, api_url?, model?}` | step 5: OWASP API test plan (password from `DAST_PASSWORD` env) |
 | `GET /scans/{id}/pages` | page list of a finished scan |
 | `GET /scans/{id}` / `GET /scans/{id}/endpoints` | result / only the endpoint list |
 
@@ -196,3 +218,10 @@ CAPTCHA, SMS/email codes and SSO redirects are reported as `BLOCKED`. Crawling a
 cd core && arch -arm64 cargo test         # locator map: HTML, JSX, Angular, signup ranking, routes
 cd backend && .venv/bin/pytest -q         # fast path, wrong password -> FAILED, no secrets in files, TOTP
 ```
+
+##sample test 
+
+DAST_PASSWORD='CompanyUser1!' .venv/bin/agentic-dast scan \
+    --url http://localhost:4200 --source ~/git-lab/ssir --user mariam_nexacom \
+    --agent --llm-provider claude-cli \
+    --endpoint "GET /api/v1/documents/{id}/download" --reveal-token
